@@ -2694,6 +2694,12 @@
 <deep_scheme           silhs="1" >off      </deep_scheme>
 <deep_scheme pbl="none"          >NONE     </deep_scheme>
 
+<yog_scheme                      >off </yog_scheme>
+<yog_nn_weights                  >NONE</yog_nn_weights>
+<yog_nn_scale                    >NONE</yog_nn_scale>
+<SAM_sounding                    >NONE</SAM_sounding>
+
+
 <shallow_scheme pbl="none"         >NONE     </shallow_scheme>
 <shallow_scheme pbl="uw"           >UW       </shallow_scheme>
 <shallow_scheme pbl="hb"           >Hack     </shallow_scheme>
