@@ -232,8 +232,8 @@ contains
          ! Total non-precip. water mix. ratio advective flux
          ! BC: advection surface flux is zero
          q_flux_adv(i,1:nrf) = outputs(out_dim_counter+1:out_dim_counter+nrf)
-!         q_flux_adv(i,1) = 0.0         
-         out_dim_counter = out_dim_counter + nrf         
+         q_flux_adv(i,1) = 0.0
+         out_dim_counter = out_dim_counter + nrf
 
          ! Total non-precip. water autoconversion tendency
          q_tend_auto(i,1:nrf) = outputs(out_dim_counter+1:out_dim_counter+nrf)

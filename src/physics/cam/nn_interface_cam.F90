@@ -82,11 +82,11 @@ contains
                                       cp_cam, &
                                       dtn, &
                                       ncol, &
-                                      precsfc, &
+                                      precsfc, snowsfc, &
                                       dqi, dqv, dqc, ds, &
                                       q_delta_adv, q_delta_auto, q_delta_sed, &
                                       t_delta_adv, t_delta_auto, t_delta_sed, t_delta_rad, &
-                                      t_flux_adv)
+                                      t_flux_adv, precflx, snowflx)
 
         !! Interface to the nn_convection parameterisation for the CAM model
       
@@ -113,12 +113,14 @@ contains
         
         real(8), dimension(:, :), intent(out) :: dqi, dqv, dqc, ds
             !! Output tendencies - CAM variables on the CAM grid
-        real(8), dimension(:), intent(out) :: precsfc
-            !! Output surface precipitation in CAM
+        real(8), dimension(:), intent(out) :: precsfc, snowsfc
+            !! Output surface precipitation/snow in CAM
 
         !! XL XL XL
         real(8), dimension(:,:), intent(out) :: q_delta_adv, q_delta_auto, q_delta_sed, t_delta_adv, t_delta_auto, t_delta_sed, t_delta_rad
         real(8), dimension(:,:), intent(out) :: t_flux_adv
+        real(8), dimension(:,:), intent(out) :: precflx, snowflx
+            !! Output rain/snow flux profiles (CAM mid-level grid) - X. Levine
 
         real(8), allocatable, dimension(:) :: ps0_cam
         real(8), allocatable, dimension(:,:) :: gamaz_cam
@@ -190,6 +192,7 @@ contains
         
         ! Initialise precipitation to 0 if required and at start of cycle if subcycling
         precsfc(:)=0.
+        snowsfc(:)=0.
 
         do i = 1,ncol
            do k = 1,pver
@@ -254,11 +257,14 @@ contains
         ! TODO Interpolate all variables in one call
         call interp_to_cam(pres_cam(1:ncol, :), pres_int_cam(1:ncol, :), pres_sfc_cam(1:ncol), t_rad_rest_tend_sam, t_rad_rest_tend(1:ncol, :))
         call interp_to_cam(pres_cam(1:ncol, :), pres_int_cam(1:ncol, :), pres_sfc_cam(1:ncol), q_tend_auto_sam, q_tend_auto(1:ncol, :))
-        call update_tendencies(dtn, tabs0_cam, q0_cam, t0_cam, pres_int_cam, t_rad_rest_tend, t_flux_adv_f, q_flux_adv_f, q_tend_auto, q_sed_flux_f, t1_cam, t_delta_adv, t_delta_auto, t_delta_sed, t_delta_rad, q1_cam, q_delta_adv, q_delta_auto, q_delta_sed, precsfc)
-                
+        call update_tendencies(dtn, tabs0_cam, q0_cam, t0_cam, pres_int_cam, t_rad_rest_tend, t_flux_adv_f, q_flux_adv_f, q_tend_auto, q_sed_flux_f, t1_cam, t_delta_adv, t_delta_auto, t_delta_sed, t_delta_rad, q1_cam, q_delta_adv, q_delta_auto, q_delta_sed, precsfc, snowsfc, precflx, snowflx)
+
         ! Convert precipitation from kg/m^2 to m by dividing by density (1000)
         precsfc = precsfc * 1.0D-3
-        
+        snowsfc = snowsfc * 1.0D-3
+        precflx = precflx * 1.0D-3
+        snowflx = snowflx * 1.0D-3
+
         !-----------------------------------------------------
         ! Formulate the output variables to CAM as required. !
         call SAM_var_conversion(t0_cam, q0_cam, tabs0_cam, qv0_cam, qc0_cam, qi0_cam, gamaz_cam, pres_cam, t1_cam, q1_cam, tabs1_cam, qv1_cam, qc1_cam, qi1_cam)
@@ -278,7 +284,10 @@ contains
         ds(1:ncol,:)  = cp_cam * (tabs1_cam(1:ncol,:) - tabs0_cam(1:ncol,:)) / dtn
         ! Convert precipitation from total in m to date in m / s by div by dtn
         precsfc = precsfc / dtn
-!        write(iulog,*)'precsfc',precsfc        
+        snowsfc = snowsfc / dtn
+        precflx = precflx / dtn
+        snowflx = snowflx / dtn
+!        write(iulog,*)'precsfc',precsfc
         !-----------------------------------------------------
 
         q_delta_adv(1:ncol, :)=q_delta_adv(1:ncol, :)/dtn
@@ -362,25 +371,28 @@ contains
     subroutine update_tendencies(dtn, tabs, q_in, t_in, pres_int, t_rad_rest_tend, &
          t_flux_adv, q_flux_adv, q_tend_auto, q_sed_flux, &
          t_out, t_delta_adv, t_delta_auto, t_delta_sed, t_delta_rad, &
-         q_out, q_delta_adv, q_delta_auto, q_delta_sed, precsfc)
-      
+         q_out, q_delta_adv, q_delta_auto, q_delta_sed, precsfc, snowsfc, precflx, snowflx)
+
       ! all fluxes are defined on half levels (pres_int)
-      
+
       integer :: ncol, nrf
       !! array sizes
       integer :: i, k
 
       real(8) :: fmaxfac
-      
-      real(8), intent(in) :: dtn    ! Seconds            
+      real(8) :: snowfrac, om          ! XL XL XL rain/snow partition
+      real(8) :: q_reset                ! XL XL XL
+
+      real(8), intent(in) :: dtn    ! Seconds
       real(8), dimension(:,:), intent(in) :: tabs, q_in, t_in
       real(8), dimension(:,:), intent(in) :: pres_int
-      real(8), dimension(:), intent(inout) :: precsfc
-            !! interface pressure [Pa] from the CAM model      
+      real(8), dimension(:), intent(inout) :: precsfc, snowsfc
+            !! interface pressure [Pa] from the CAM model
       real(8), dimension(:,:), intent(inout) :: t_rad_rest_tend, q_tend_auto, t_flux_adv, q_flux_adv, q_sed_flux
       real(8), dimension(:,:), intent(out) :: t_delta_adv, q_delta_adv, q_delta_sed
       real(8), dimension(:,:), intent(out) :: t_out, t_delta_auto, t_delta_sed, t_delta_rad
-      real(8), dimension(:,:), intent(out) :: q_out, q_delta_auto     
+      real(8), dimension(:,:), intent(out) :: q_out, q_delta_auto
+      real(8), dimension(:,:), intent(out) :: precflx, snowflx  ! XL XL XL
 
       real(8), allocatable, dimension(:,:) :: irhoadzdz, dp, omp, fac, nn_mask
 
@@ -413,7 +425,13 @@ contains
          omp(i,:) = 0.
          fac(i,:) = 0.
          precsfc(i) = 0.
-         
+         snowsfc(i) = 0.
+
+         precflx(i,:) = 0.
+         snowflx(i,:) = 0.
+         snowfrac = 0.0
+         q_reset = 1.0E-10 ! XL XL XL
+
          !-----------------------------------------------------
          ! Apply physical constraints and update q and t
          do k=1,nrf
@@ -462,50 +480,89 @@ contains
          end do      
          ! Compute autoconversion on dt (dt = -dq*(latent_heat/cp))
          t_delta_auto(i,1:nrf) = - q_delta_auto(i,1:nrf)*fac(i,1:nrf)
-         ! Update q and t with delta values 
+         ! Update q and t with delta values
          q_out(i,1:nrf) = q_out(i,1:nrf) + q_delta_auto(i,1:nrf)
          t_out(i,1:nrf) = t_out(i,1:nrf) + t_delta_auto(i,1:nrf)
-         
-         ! Apply radiation rest tendency (multiply by dtn to get delta value)
-         t_delta_rad(i,1:nrf) = t_rad_rest_tend(i,1:nrf)*dtn
-         ! Update t with delta values 
-         t_out(i,1:nrf) = t_out(i,1:nrf) + t_delta_rad(i,1:nrf)                  
 
-         ! As a final check enforce q must be >= 0.0 - reset q_out to q_in if q_out <0
-         ! This reset is a source of non-precipitating water, which is assumed to be from autoconversion
-         ! (e.g. droplet evaporation, ice sublimation, re-entrainment of falling condensate, breakup/collision droplets/crystals)
-         ! This added autoconversion implies a decrease in specific energy ('cooling') locally.
+         ! As a final check enforce q must be >= 0.0 - reset q_out to a small
+         ! epsilon (q_reset) if q_out < 0. This reset is a source of
+         ! non-precipitating water, which is assumed to come from autoconversion
+         ! [precipitating water] (e.g. droplet evaporation, ice sublimation,
+         ! re-entrainment of falling condensate, breakup/collision droplets/crystals).
+         ! This positive autoconversion implies a decrease in specific energy
+         ! ('cooling') locally. NB: enough precipitating water must be available
+         ! to be converted to non-precipitating form. XL XL XL
 
          ! Note 1: (negative) autoconversion terms sumed over the column cannot be less than the positive source of moisture added by this reset - if so, we end up with net positive column autoconversion (negative precipitation) - if precipitation is negative, I reset the entire column by setting all tendencies to 0.
          ! Note 2: we do not consider moisture reset to affect either advection or sedimentation terms. Doing so would lead to column water not being conserved despite advection acting conservatively.
          do k = 1,nrf
             if ( q_out(i,k) < 0.0 ) then
-!               write(iulog,*)'Negative q at level ',k, ' - total q tendency reset to 0 by autoconversion'
-               q_delta_auto(i,k) = q_delta_auto(i,k) + (q_in(i,k) - q_out(i,k))
-               t_out(i,k) = t_out(i,k) - fac(i,k) * (q_in(i,k) - q_out(i,k))
-               q_out(i,k) = q_in(i,k)
+               q_delta_auto(i,k) = q_delta_auto(i,k) + (q_reset - q_out(i,k))
+               t_out(i,k) = t_out(i,k) - fac(i,k) * (q_reset - q_out(i,k))
+               q_out(i,k) = q_reset
             end if
          end do
-         
+
          ! Compute net water loss in column (precipitation)
          do k=1,nrf
-            precsfc(i) = precsfc(i) - (q_out(i,k) - q_in(i,k))* dp(i,k) / ggr                       
+            precsfc(i) = precsfc(i) - (q_out(i,k) - q_in(i,k))* dp(i,k) / ggr
          end do
 
-         if ( precsfc(i) < 0.0 ) then
-!            write(iulog,*)'Negative Precipitation - All tendencies set to 0 in column'            
+         ! Compute snow at surface (lowest atmospheric level) - XL XL XL
+         if(tabs(i,1) >= tprmax) then
+            ! 100% rain
+            snowfrac = 0.0
+         elseif(tabs(i,1) <= tprmin) then
+            ! 100% snow
+            snowfrac = 1.0
+         else
+            ! mixed-phase
+            om = (tabs(i,1) - tprmin) / (tprmax - tprmin)
+            snowfrac = 1.0 - om
+         endif
+         snowsfc(i) = snowfrac * precsfc(i)
+
+         ! precflx/snowflx: using the formula (A10-13) in KHAIROUTDINOV and
+         ! RANDALL 2002 - XL XL XL
+         precflx(i,nrf) = 0.0
+         snowflx(i,nrf) = 0.0
+         do k=nrf-1,1,-1
+            precflx(i,k) = precflx(i,k+1) - q_delta_auto(i,k) * dp(i,k) / ggr
+            precflx(i,k) = max(precflx(i,k),0.0)
+            if(tabs(i,k) >= tprmax) then
+               ! 100% rain
+               snowfrac = 0.0
+            elseif(tabs(i,k) <= tprmin) then
+               ! 100% snow
+               snowfrac = 1.0
+            else
+               ! mixed-phase
+               om = (tabs(i,k) - tprmin) / (tprmax - tprmin)
+               snowfrac = 1.0 - om
+            endif
+            snowflx(i,k) = snowfrac * precflx(i,k)
+         end do
+
+         ! Apply radiation rest tendency (multiply by dtn to get delta value)
+         t_delta_rad(i,1:nrf) = t_rad_rest_tend(i,1:nrf)*dtn
+         ! Update t with delta values
+         t_out(i,1:nrf) = t_out(i,1:nrf) + t_delta_rad(i,1:nrf)
+
+         if ( precsfc(i) <= 0.0 ) then
+!            write(iulog,*)'Negative Precipitation - All tendencies set to 0 in column'
             q_out(i,1:nrf) = q_in(i,1:nrf)
             t_out(i,1:nrf) = t_in(i,1:nrf)
             q_delta_auto(i,1:nrf) = 0.0
-            t_delta_auto(i,1:nrf) = 0.0            
+            t_delta_auto(i,1:nrf) = 0.0
             q_delta_adv(i,1:nrf) = 0.0
-            t_delta_adv(i,1:nrf) = 0.0            
+            t_delta_adv(i,1:nrf) = 0.0
             q_delta_sed(i,1:nrf) = 0.0
-            t_delta_sed(i,1:nrf) = 0.0            
+            t_delta_sed(i,1:nrf) = 0.0
             t_delta_rad(i,1:nrf) = 0.0
             precsfc(i) = 0.0
+            snowsfc(i) = 0.0
          end if
-                  
+
       end do
 
       ! deallocate
@@ -555,7 +612,20 @@ contains
             ! assess whether sam levels exists at cam level
             if (p_norm_sam(nz_sam) .gt. p_norm_cam(i,k)) then
                flux_adv_cam(i,k) = 0.0
-            else               
+            else if (p_norm_cam(i,k) > p_norm_sam(2)) then
+               ! CAM level falls between SAM's level 1 (p_norm_sam(1)==1.0 by
+               ! construction) and level 2 -- extrapolate from levels 1-2
+               ! directly instead of the generic search below. Without this
+               ! branch, if p_norm_cam(i,k) ever comes out even slightly above
+               ! 1.0 (pres_sfc_cam and presi(1) are computed through different
+               ! code paths and aren't guaranteed bit-identical), the do-while
+               ! loop below never increments k_l past 1, leaving k_l=0 after
+               ! "k_l = k_l - 1" -- an out-of-bounds read of p_norm_sam(0).
+               ! Matches xlevine's CAM_FHIST_NNCONV_3017 nn_interface_cam.F90.
+               flux_adv_cam(i,k) = flux_adv_sam(i,1) &
+                    + (p_norm_cam(i,k)-1.0) &
+                    * (flux_adv_sam(i,2)-flux_adv_sam(i,1))/(p_norm_sam(2)-1.0)
+            else
                ! find sam level just below cam level: k_l
                k_l = 1
                do while (p_norm_sam(k_l) .ge. p_norm_cam(i,k) .and. k_l < nz_sam)
@@ -563,10 +633,10 @@ contains
                end do
                k_l = k_l - 1
                k_u = k_l + 1
-               
+
                if (p_norm_sam(k_l)==p_norm_cam(i,k)) then
                   flux_adv_cam(i,k) = flux_adv_sam(i,k_l)
-               else                                 
+               else
                   ! linearly interpolate
                   flux_adv_cam(i,k) = flux_adv_sam(i,k_l) + (flux_adv_sam(i,k_u)-flux_adv_sam(i,k_l))*(p_norm_cam(i,k)-p_norm_sam(k_l))/(p_norm_sam(k_u)-p_norm_sam(k_l))
                end if

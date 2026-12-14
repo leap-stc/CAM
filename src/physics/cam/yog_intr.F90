@@ -7,19 +7,19 @@ module yog_intr
 !
 ! Author: J.W. Atkinson
 ! January 2024
+!
+! Merged version: adds zm_ideep-gated triggering (replacing the yog_lat_max
+! tropics-only mask), snow tracking, and DP_FLXPRC/DP_FLXSNW/DP_CLDLIQ/DP_CLDICE
+! pbuf coupling from X. Levine's CAM_FHIST_NNCONV branch, while keeping the
+! FTorch-based nn_interface_CAM/nn_convection_flux/nn_cf_net stack (which needs
+! the separate yog_nn_scale metadata file that X. Levine's branch dropped).
 !---------------------------------------------------------------------------------
-   use cam_history,     only: addfld, add_default, horiz_only
-   use cam_logfile,     only: iulog
-   use spmd_utils,      only: masterproc
-   use phys_control,    only: phys_getopts
-   use shr_kind_mod,    only: r8 => shr_kind_r8
-   use nn_interface_CAM,only: nn_convection_flux_CAM_init, &
-                           nn_convection_flux_CAM,                   &
-                           nn_convection_flux_CAM_finalize
-
-   use physconst,    only: cpair, pi
+   use shr_kind_mod, only: r8=>shr_kind_r8
+   use physconst,    only: cpair
    use ppgrid,       only: pver, pcols, pverp, begchunk, endchunk
    use cam_abortutils,   only: endrun
+   use physconst,        only: pi
+   use spmd_utils,       only: masterproc
    use perf_mod
    use cam_logfile,  only: iulog
    use constituents, only: cnst_add
@@ -27,35 +27,61 @@ module yog_intr
    implicit none
    private
    save
-   character(len=136),     save :: yog_nn_weights  = ''    ! location of weights for the YOG NN, set in namelist
-   character(len=136),     save :: yog_nn_scale    = ''    ! location of dimensions and scaling parameters  set in namelist
-   character(len=136),     save :: SAM_sounding    = ''    ! location of SAM sounding profile for the YOG NN, set in namelist
-   real(r8),               save :: yog_lat_max     = 30._r8 ! restrict YOG to |lat| <= yog_lat_max degrees
-                                                              ! (NN was trained on tropical SAM data; applying
-                                                              ! it at high latitudes/cold columns produced an
-                                                              ! out-of-distribution blow-up that crashed CLUBB)
-
 
    ! Public methods
 
    public ::&
+      yog_register,           &! register DP_CLDLIQ/DP_CLDICE with the physics buffer
       yog_readnl,             &! read namelist for YOG scheme/module
       yog_init,               &! initialize YOG scheme/module
       yog_final,              &! finalize YOG scheme/module
       yog_tend                 ! return tendencies
 
-   integer :: prec_dp_idx
+   character(len=136) :: yog_nn_weights    ! location of weights for the YOG NN, set in namelist
+   character(len=136) :: yog_nn_scale      ! location of dimensions and scaling parameters, set in namelist
+   character(len=136) :: SAM_sounding      ! location of SAM sounding profile for the YOG NN, set in namelist
 
+   integer :: prec_dp_idx, snow_dp_idx
+   integer :: dp_flxprc_idx, dp_flxsnw_idx, dp_cldice_idx, dp_cldliq_idx
+
+   real(r8), parameter :: ice_mass_to_num = 0.5_r8 ! XL XL XL default value in ZM scheme is 1.0
+   real(r8), parameter :: liq_mass_to_num = 1.0_r8 ! XL XL XL default value in ZM scheme is 1.0
 
 !=========================================================================================
 contains
 !=========================================================================================
 
+subroutine yog_register
+
+ !----------------------------------------
+ ! Purpose: register fields with the physics buffer
+ !----------------------------------------
+ ! NOTE: DP_FLXPRC and DP_FLXSNW are already registered by ZM's own
+ ! convect_deep_register (zm_conv_intr.F90) -- deep_scheme stays 'ZM' with
+ ! YOG applied as an additive correction on top, so re-registering those two
+ ! names here would abort with a duplicate pbuf field error. Only the two
+ ! genuinely new fields are registered here; yog_tend adds its contribution
+ ! into the existing DP_FLXPRC/DP_FLXSNW fields rather than overwriting them.
+
+   use physics_buffer, only : pbuf_add_field, dtype_r8, dtype_i4
+
+   implicit none
+
+   integer idx
+
+   call pbuf_add_field('DP_CLDLIQ','global',dtype_r8,(/pcols,pver/), dp_cldliq_idx)
+   call pbuf_add_field('DP_CLDICE','global',dtype_r8,(/pcols,pver/), dp_cldice_idx)
+
+end subroutine yog_register
+
+!=========================================================================================
+
 subroutine yog_readnl(nlfile)
 
-   use spmd_utils,      only: mpi_character, mpi_real8, masterprocid, mpicom
+   use spmd_utils,      only: mpi_character, masterprocid, mpicom
    use namelist_utils,  only: find_group_name
    use units,           only: getunit, freeunit
+   use zm_ideep,        only: zm_ideep_readnl ! XL XL XL
 
    character(len=*), intent(in) :: nlfile  ! filepath for file containing namelist input
 
@@ -63,7 +89,7 @@ subroutine yog_readnl(nlfile)
    integer :: unitn, ierr
    character(len=*), parameter :: subname = 'yog_readnl'
 
-   namelist /yog_params_nl/ yog_nn_weights,  yog_nn_scale, SAM_sounding, yog_lat_max
+   namelist /yog_params_nl/ yog_nn_weights, yog_nn_scale, SAM_sounding
    !-----------------------------------------------------------------------------
 
    if (masterproc) then
@@ -88,8 +114,10 @@ subroutine yog_readnl(nlfile)
    if (ierr /= 0) call endrun("yog_readnl: FATAL: mpi_bcast: yog_nn_scale")
    call mpi_bcast(SAM_sounding, len(SAM_sounding), mpi_character, masterprocid, mpicom, ierr)
    if (ierr /= 0) call endrun("yog_readnl: FATAL: mpi_bcast: SAM_sounding")
-   call mpi_bcast(yog_lat_max, 1, mpi_real8, masterprocid, mpicom, ierr)
-   if (ierr /= 0) call endrun("yog_readnl: FATAL: mpi_bcast: yog_lat_max")
+
+   ! zm_ideep needs zmconv_num_cin from the same zmconv_nl namelist group
+   ! the real ZM scheme reads -- nlfile is already in scope here. XL XL XL
+   call zm_ideep_readnl(nlfile)
 
 end subroutine yog_readnl
 
@@ -101,10 +129,13 @@ subroutine yog_init()
 ! Purpose:  declare output fields, initialize variables needed by convection
 !----------------------------------------
 
-  use cam_history,        only: addfld, add_default, horiz_only
+  use cam_history,    only: addfld, add_default, horiz_only
   use nn_interface_CAM,   only: nn_convection_flux_CAM_init
-  use spmd_utils,         only: masterproc
-  use phys_control,       only: phys_getopts
+
+  use zm_ideep, only: zm_ideep_init ! XL XL XL
+
+  use spmd_utils,     only: masterproc
+  use phys_control,   only: phys_getopts
 
   integer istat
   logical :: history_budget ! output tendencies and state variables for
@@ -113,11 +144,12 @@ subroutine yog_init()
   integer :: history_budget_histfile_num ! output history file number for budget fields
 
   ! Register fields with the output buffer
-  call addfld ('YOGDT  ',    (/ 'lev' /),  'A', 'K/s','T tendency - Yuval-OGorman moist convection')
-  call addfld ('YOGDQ  ',    (/ 'lev' /),  'A', 'kg/kg/s','Q tendency - Yuval-OGorman moist convection')
-  call addfld ('YOGDICE',    (/ 'lev' /),  'A', 'kg/kg/s','Cloud ice tendency - Yuval-OGorman convection')
-  call addfld ('YOGDLIQ',    (/ 'lev' /),  'A', 'kg/kg/s','Cloud liq tendency - Yuval-OGorman convection')
-  call addfld ('PREC_YOG',   horiz_only ,  'A', 'm/s','Surface preciptation - Yuval-OGorman convection')
+  call addfld ('YOGDT  ',   (/ 'lev' /),  'A', 'K/s','T tendency - Yuval-OGorman moist convection')
+  call addfld ('YOGDQ  ',   (/ 'lev' /),  'A', 'kg/kg/s','Q tendency - Yuval-OGorman moist convection')
+  call addfld ('YOGDICE',   (/ 'lev' /),  'A', 'kg/kg/s','Cloud ice tendency - Yuval-OGorman convection')
+  call addfld ('YOGDLIQ',   (/ 'lev' /),  'A', 'kg/kg/s','Cloud liq tendency - Yuval-OGorman convection')
+  call addfld ('PREC_YOG',  horiz_only ,  'A', 'm/s','Surface preciptation - Yuval-OGorman convection')
+  call addfld ('SNOW_YOG',  horiz_only ,  'A', 'm/s','Surface snow - Yuval-OGorman convection')
   call addfld ('YOGDNUMLIQ', (/ 'lev' /),  'A', 'N/s','Cloud liq number conc. tendency - Yuval-OGorman convection')
   call addfld ('YOGDNUMICE', (/ 'lev' /),  'A', 'N/s','Cloud ice number conc. tendency - Yuval-OGorman convection')
 
@@ -128,7 +160,13 @@ subroutine yog_init()
   call addfld ('YOG_DT_AUTO ',   (/ 'lev' /),  'A', 'J/kg/s','H cloud microphysics tend. - YOG')
   call addfld ('YOG_DT_SED  ',   (/ 'lev' /),  'A', 'J/kg/s','H cloud ice sediment. flux conv. - YOG')
   call addfld ('YOG_DT_RAD  ',   (/ 'lev' /),  'A', 'J/kg/s','H radiative & phase change tend. - YOG')
+
   call addfld ('YOG_DT_ADVFLX  ',   (/ 'lev' /),  'A', 'J/m2/s','H subg. vert. adv. flux - YOG')
+
+  call addfld ('DP_CLDLIQ', (/ 'lev' /),  'A', 'kg/kg', 'deep gbm cloud liquid water')
+  call addfld ('DP_CLDICE', (/ 'lev' /),  'A', 'kg/kg', 'deep gbm cloud ice water')
+  call addfld ('DP_FLXPRC', (/ 'lev' /),  'A', 'kg/m2/s', 'deep interface gbm convective precipitation flux')
+  call addfld ('DP_FLXSNW', (/ 'lev' /),  'A', 'kg/m2/s', 'deep interface gbm convective snow flux')
 
   if (masterproc) then
      write(iulog,*)'YOG output fields added to buffer'
@@ -138,11 +176,12 @@ subroutine yog_init()
                      history_budget_histfile_num_out = history_budget_histfile_num)
 
   if ( history_budget ) then
-     call add_default('YOGDT  ', history_budget_histfile_num, ' ')
-     call add_default('YOGDQ  ', history_budget_histfile_num, ' ')
-     call add_default('YOGDICE', history_budget_histfile_num, ' ')
-     call add_default('YOGDLIQ', history_budget_histfile_num, ' ')
+     call add_default('YOGDT  ' , history_budget_histfile_num, ' ')
+     call add_default('YOGDQ  ' , history_budget_histfile_num, ' ')
+     call add_default('YOGDICE' , history_budget_histfile_num, ' ')
+     call add_default('YOGDLIQ' , history_budget_histfile_num, ' ')
      call add_default('PREC_YOG', history_budget_histfile_num, ' ')
+     call add_default('SNOW_YOG', history_budget_histfile_num, ' ')
      call add_default('YOGDNUMLIQ', history_budget_histfile_num, ' ')
      call add_default('YOGDNUMICE', history_budget_histfile_num, ' ')
 
@@ -153,15 +192,25 @@ subroutine yog_init()
      call add_default('YOG_DT_AUTO' , history_budget_histfile_num, ' ')
      call add_default('YOG_DT_SED ' , history_budget_histfile_num, ' ')
      call add_default('YOG_DT_RAD ' , history_budget_histfile_num, ' ')
+
      call add_default('YOG_DT_ADVFLX ' , history_budget_histfile_num, ' ')
+
+     ! XL XL XL
+     call add_default('DP_CLDLIQ', history_budget_histfile_num, ' ')
+     call add_default('DP_CLDICE', history_budget_histfile_num, ' ')
+
   end if
+
+  ! zm_ideep_init is now self-sufficient: it computes limcnv itself (from
+  ! CAM's ref_pres module) and caches the pblh/tpert pbuf indices it needs
+  ! -- no arguments required. XL XL XL
+  call zm_ideep_init()
 
   call nn_convection_flux_CAM_init(yog_nn_weights, yog_nn_scale, SAM_sounding)
   if (masterproc) then
      write(iulog,*)'yog_nn_weights at: ', yog_nn_weights
      write(iulog,*)'yog_nn_scale at: ', yog_nn_scale
      write(iulog,*)'SAM_sounding at: ', SAM_sounding
-     write(iulog,*)'yog_lat_max at: ', yog_lat_max
      write(iulog,*)'YOG scheme initialised'
   endif
 
@@ -194,6 +243,7 @@ subroutine yog_tend(ztodt, state, ptend, pbuf, landfrac)
    use physics_types,  only: physics_ptend_init
    use physics_buffer, only: physics_buffer_desc, pbuf_get_index, pbuf_get_field
    use constituents,   only: pcnst, cnst_get_ind
+   use zm_ideep,       only: compute_ideep ! XL XL XL
 
    use nn_interface_CAM,   only: nn_convection_flux_CAM
 
@@ -208,7 +258,7 @@ subroutine yog_tend(ztodt, state, ptend, pbuf, landfrac)
 
    ! Local variables
 
-   integer :: i, k
+   integer :: i,k
    integer :: ixcldice, ixcldliq      ! constituent indices for cloud liquid and ice water.
    integer :: ixnumice, ixnumliq      ! constituent indices for cloud liquid and ice number concentration.
    integer :: lchnk                   ! chunk identifier
@@ -217,16 +267,26 @@ subroutine yog_tend(ztodt, state, ptend, pbuf, landfrac)
    real(r8) :: ftem(pcols,pver)       ! Temporary workspace for outfld variables
    real(r8) :: num_tem                ! Temporary holder for number tendency
 
-   real(r8) :: q_delta_adv(pcols,pver), q_delta_auto(pcols,pver), q_delta_sed(pcols,pver), &
-               t_delta_adv(pcols,pver), t_delta_auto(pcols,pver), t_delta_sed(pcols,pver), &
-               t_delta_rad(pcols,pver), t_flux_adv(pcols,pver)
+   real(r8) :: q_delta_adv(pcols,pver), q_delta_auto(pcols,pver), q_delta_sed(pcols,pver), t_delta_adv(pcols,pver), t_delta_auto(pcols,pver), t_delta_sed(pcols,pver), t_delta_rad(pcols,pver), t_flux_adv(pcols,pver)
+   real(r8) :: precflx(pcols,pver), snowflx(pcols,pver)
 
+   integer  :: ideep(pcols), lengath            ! XL XL XL
+   real(r8) :: cape(pcols)                      ! XL XL XL
+   integer  :: lel(pcols)                       ! level of neutral buoyancy, from compute_ideep
+
+   real(r8) :: ptends(pcols,pver),ptendqv(pcols,pver),ptendqi(pcols,pver),ptendql(pcols,pver)
+   real(r8) :: q_delta_adv_(pcols,pver), q_delta_auto_(pcols,pver), q_delta_sed_(pcols,pver), t_delta_adv_(pcols,pver), t_delta_auto_(pcols,pver), t_delta_sed_(pcols,pver), t_delta_rad_(pcols,pver), t_flux_adv_(pcols,pver), precflx_(pcols,pver), snowflx_(pcols,pver)
+   real(r8) :: precsfc(pcols),snowsfc(pcols)
+
+   real(r8), pointer, dimension(:,:) :: dp_cldice, dp_cldliq, dp_flxprc, dp_flxsnw
    logical  :: lq(pcnst)
 
    ! physics buffer fields
    real(r8), pointer, dimension(:)   :: prec         ! total precipitation
+   real(r8), pointer, dimension(:)   :: snow         ! total snow
 
-   real(r8) :: yog_precsfc(pcols)  ! scattered precip flux at each level
+   real(r8) :: yog_precsfc(pcols)   ! precipitation at surface
+   real(r8) :: yog_snowsfc(pcols)   ! snow at surface
 
    lchnk = state%lchnk
    ncol  = state%ncol
@@ -235,12 +295,35 @@ subroutine yog_tend(ztodt, state, ptend, pbuf, landfrac)
    ! Note that prec_dp is initialised in the physics buffer and zeroed for deep_scheme='off'
    prec_dp_idx     = pbuf_get_index('PREC_DP')
    call pbuf_get_field(pbuf, prec_dp_idx,     prec )
+   snow_dp_idx     = pbuf_get_index('SNOW_DP')
+   call pbuf_get_field(pbuf, snow_dp_idx,     snow )
+
+   ! DP_FLXPRC/DP_FLXSNW are owned by ZM (zm_conv_intr.F90); we only fetch
+   ! the existing field here and add YOG's contribution on top of it below.
+   dp_flxprc_idx = pbuf_get_index('DP_FLXPRC')
+   call pbuf_get_field(pbuf, dp_flxprc_idx, dp_flxprc )
+   dp_flxsnw_idx = pbuf_get_index('DP_FLXSNW')
+   call pbuf_get_field(pbuf, dp_flxsnw_idx, dp_flxsnw)
+   dp_cldliq_idx = pbuf_get_index('DP_CLDLIQ')
+   call pbuf_get_field(pbuf, dp_cldliq_idx, dp_cldliq )
+   dp_cldice_idx = pbuf_get_index('DP_CLDICE')
+   call pbuf_get_field(pbuf, dp_cldice_idx, dp_cldice )
+
+   dp_cldliq(:ncol,:) = 0._r8
+   dp_cldice(:ncol,:) = 0._r8
 
    call cnst_get_ind('CLDLIQ', ixcldliq)
    call cnst_get_ind('CLDICE', ixcldice)
 
    lq(:) = .true.
    call physics_ptend_init(ptend, state%psetcols, 'yogNN', ls=.true., lq=lq(:))! initialize ptend type for YOG
+
+   ! zm_ideep's compute_ideep now only needs lchnk/ncol/state fields plus
+   ! pbuf -- it fetches pblh/tpert from the physics buffer itself, the
+   ! same way convect_deep_tend does for the real ZM scheme. XL XL XL
+   call compute_ideep(lchnk, ncol, state%t, state%q(:,:,1), &
+                       state%pmid, state%pint, state%zm, state%phis, &
+                       state%zi, pbuf, ideep, lengath, cape, lel)
 
    call nn_convection_flux_CAM(state%pmid(:,pver:1:-1), state%pint(:,pverp:1:-1), state%ps, &
                                state%t(:,pver:1:-1), state%q(:,pver:1:-1,1), &
@@ -250,90 +333,141 @@ subroutine yog_tend(ztodt, state, ptend, pbuf, landfrac)
                                cpair, &
                                ztodt, &
                                ncol, &
-                               yog_precsfc, &
+                               yog_precsfc, yog_snowsfc, &
                                ptend%q(:,pver:1:-1,ixcldice), ptend%q(:,pver:1:-1,1), &
                                ptend%q(:,pver:1:-1,ixcldliq), ptend%s(:,pver:1:-1), &
                                q_delta_adv(:,pver:1:-1), q_delta_auto(:,pver:1:-1), &
                                q_delta_sed(:,pver:1:-1), t_delta_adv(:,pver:1:-1), &
                                t_delta_auto(:,pver:1:-1), t_delta_sed(:,pver:1:-1), &
-                               t_delta_rad(:,pver:1:-1), t_flux_adv(:,pver:1:-1))
+                               t_delta_rad(:,pver:1:-1), t_flux_adv(:,pver:1:-1),&
+                               precflx(:,pver:1:-1), snowflx(:,pver:1:-1))
 
+   ! XL XL XL
+   ptends(:,:) = 0._r8
+   ptendqv(:,:) = 0._r8
+   ptendqi(:,:) = 0._r8
+   ptendql(:,:) = 0._r8
+   precsfc(:) = 0._r8
+   snowsfc(:) = 0._r8
 
-   ! Restrict YOG to the tropics: the NN was trained on tropical SAM data,
-   ! and applying it at high latitudes/cold columns produced an
-   ! out-of-distribution tendency blow-up that crashed CLUBB (see job
-   ! 6514906, nstep 1254, lat~68N: YOGDT reached 0.55 K/s). ZM continues
-   ! to handle deep convection everywhere regardless of this mask, since
-   ! YOG is an additive correction applied after convect_deep_tend.
-   do i = 1, ncol
-      if (abs(state%lat(i)) * 180._r8/pi > yog_lat_max) then
-         ptend%s(i,:pver)          = 0._r8
-         ptend%q(i,:pver,1)        = 0._r8
-         ptend%q(i,:pver,ixcldice) = 0._r8
-         ptend%q(i,:pver,ixcldliq) = 0._r8
-         yog_precsfc(i)            = 0._r8
-         q_delta_adv(i,:pver)      = 0._r8
-         q_delta_auto(i,:pver)     = 0._r8
-         q_delta_sed(i,:pver)      = 0._r8
-         t_delta_adv(i,:pver)      = 0._r8
-         t_delta_auto(i,:pver)     = 0._r8
-         t_delta_sed(i,:pver)      = 0._r8
-         t_delta_rad(i,:pver)      = 0._r8
-         t_flux_adv(i,:pver)       = 0._r8
-      end if
+   precflx_(:,:) = 0._r8
+   snowflx_(:,:) = 0._r8
+
+   q_delta_adv_(:,:) = 0._r8
+   q_delta_auto_(:,:) = 0._r8
+   q_delta_sed_(:,:) = 0._r8
+   t_delta_adv_(:,:) = 0._r8
+   t_delta_auto_(:,:) = 0._r8
+   t_delta_sed_(:,:) = 0._r8
+   t_delta_rad_(:,:) = 0._r8
+   t_flux_adv_(:,:) = 0._r8
+
+   do i = 1,lengath
+      do k=1,pver
+      ptends(ideep(i),k) = ptend%s(ideep(i),k)
+      ptendqv(ideep(i),k) = ptend%q(ideep(i),k,1)
+      ptendqi(ideep(i),k) = ptend%q(ideep(i),k,ixcldice)
+      ptendql(ideep(i),k) = ptend%q(ideep(i),k,ixcldliq)
+      precsfc(ideep(i)) = yog_precsfc(ideep(i))
+      snowsfc(ideep(i)) = yog_snowsfc(ideep(i))
+
+      q_delta_adv_(ideep(i),k) = q_delta_adv(ideep(i),k)
+      q_delta_auto_(ideep(i),k) = q_delta_auto(ideep(i),k)
+      q_delta_sed_(ideep(i),k) = q_delta_sed(ideep(i),k)
+      t_delta_adv_(ideep(i),k) = t_delta_adv(ideep(i),k)
+      t_delta_auto_(ideep(i),k) = t_delta_auto(ideep(i),k)
+      t_delta_sed_(ideep(i),k) = t_delta_sed(ideep(i),k)
+      t_delta_rad_(ideep(i),k) = t_delta_rad(ideep(i),k)
+      t_flux_adv_(ideep(i),k) = t_flux_adv(ideep(i),k)
+
+      precflx_(ideep(i),k) = precflx(ideep(i),k)
+      snowflx_(ideep(i),k) = snowflx(ideep(i),k)
+
+      end do
    end do
 
+   ftem(:ncol,:pver) = ptends(:ncol,:pver)/cpair
+   call outfld('YOGDT   ',ftem ,pcols   ,lchnk   )
+   call outfld('YOGDQ   ',ptendqv ,pcols  ,lchnk   )
+   call outfld('YOGDICE ',ptendqi ,pcols   ,lchnk   )
+   call outfld('YOGDLIQ ',ptendql ,pcols   ,lchnk   )
+   call outfld('PREC_YOG',precsfc ,pcols   ,lchnk   )
+   call outfld('SNOW_YOG',snowsfc ,pcols   ,lchnk   )
 
-   ftem(:ncol,:pver) = ptend%s(:ncol,:pver)/cpair
-   call outfld('YOGDT   ',ftem               ,pcols   ,lchnk   )
-   call outfld('YOGDQ   ',ptend%q(1,1,1) ,pcols   ,lchnk   )
-   call outfld('YOGDICE ',ptend%q(1,1,ixcldice) ,pcols   ,lchnk   )
-   call outfld('YOGDLIQ ',ptend%q(1,1,ixcldliq) ,pcols   ,lchnk   )
-   call outfld('PREC_YOG',yog_precsfc ,pcols   ,lchnk   )
+   call outfld('YOG_DQ_ADV   ',q_delta_adv_ ,pcols   ,lchnk   )
+   call outfld('YOG_DQ_AUTO  ',q_delta_auto_,pcols   ,lchnk   )
+   call outfld('YOG_DQ_SED   ',q_delta_sed_ ,pcols   ,lchnk   )
+   call outfld('YOG_DT_ADV   ',t_delta_adv_ ,pcols   ,lchnk   )
+   call outfld('YOG_DT_AUTO  ',t_delta_auto_,pcols   ,lchnk   )
+   call outfld('YOG_DT_SED   ',t_delta_sed_ ,pcols   ,lchnk   )
+   call outfld('YOG_DT_RAD   ',t_delta_rad_,pcols   ,lchnk   )
 
-   call outfld('YOG_DQ_ADV   ',q_delta_adv ,pcols   ,lchnk   )
-   call outfld('YOG_DQ_AUTO  ',q_delta_auto,pcols   ,lchnk   )
-   call outfld('YOG_DQ_SED   ',q_delta_sed ,pcols   ,lchnk   )
-   call outfld('YOG_DT_ADV   ',t_delta_adv ,pcols   ,lchnk   )
-   call outfld('YOG_DT_AUTO  ',t_delta_auto,pcols   ,lchnk   )
-   call outfld('YOG_DT_SED   ',t_delta_sed ,pcols   ,lchnk   )
-   call outfld('YOG_DT_RAD   ',t_delta_rad ,pcols   ,lchnk   )
-   call outfld('YOG_DT_ADVFLX   ', t_flux_adv,pcols   ,lchnk   )
+   call outfld('YOG_DT_ADVFLX   ', t_flux_adv_,pcols   ,lchnk   )
 
+
+   do k = 1, pver
+      do i = 1, ncol
+
+      ptend%s(i,k) = ptends(i,k)
+      ptend%q(i,k,1) = ptendqv(i,k)
+      ptend%q(i,k,ixcldice) = ptendqi(i,k)
+      ptend%q(i,k,ixcldliq) = ptendql(i,k)
+
+      end do
+   end do
 
    ! Add prec_yog to prec_dp for passing to physpkg and coupler
    ! Note that prec_dp is initialised in the physics buffer and zeroed for deep_scheme='off'
-   prec(:ncol) = prec(:ncol) + yog_precsfc(:ncol)
+   prec(:ncol) = prec(:ncol) + precsfc(:ncol)
+   snow(:ncol) = snow(:ncol) + snowsfc(:ncol)
 
+   ! DP_FLXPRC/DP_FLXSNW already carry ZM's own convective flux profile --
+   ! YOG is an additive correction, so add into it rather than overwrite.
+   dp_flxprc(:ncol,:pver) = dp_flxprc(:ncol,:pver) + precflx_(:ncol,:pver)
+   dp_flxsnw(:ncol,:pver) = dp_flxsnw(:ncol,:pver) + snowflx_(:ncol,:pver)
 
    ! Update the number concentration tendencies for liquid and ice species for all cells
    ! Match calculations in the `clubb_tend_cam()` subroutine
    ! YOG could produce negative number tendency, so we ensure it doesn't reduce total
    ! number concentration below 0.0 - note that a check on this is also made in physics_update()
+   ! XL XL XL
    call cnst_get_ind('NUMLIQ', ixnumliq)
    call cnst_get_ind('NUMICE', ixnumice)
+
    do k = 1, pver
-   do i = 1, ncol
-      ! Liquid
-      num_tem = 3. * ptend%q(i,k,ixcldliq) / (4.0*3.14* 8.0e-6**3*997.0)
-      if (num_tem .lt. 0) then
-         ptend%q(i,k,ixnumliq) = - min(-num_tem, state%q(i,k,ixnumliq)/ztodt)
-      else
-         ptend%q(i,k,ixnumliq) = num_tem
-      endif
-      ! Ice
-      num_tem = 3. * ptend%q(i,k,ixcldice) / (4.0*3.14*25.0e-6**3*500.0) * 0.2
-      if (num_tem .lt. 0) then
-         ptend%q(i,k,ixnumice) = - min(-num_tem, state%q(i,k,ixnumice)/ztodt)
-      else
-         ptend%q(i,k,ixnumice) = num_tem
-      endif
-   end do
+      do i = 1, ncol
+         ! Liquid
+         if (ptend%q(i,k,ixcldliq) .lt. 0) then
+            if (state%q(i,k,ixcldliq) .gt. 0) then
+               ! change number in proportion to current number
+               num_tem = ptend%q(i,k,ixcldliq) / state%q(i,k,ixcldliq) * state%q(i,k,ixnumliq)
+            else
+               num_tem = 0.0
+            endif
+            ptend%q(i,k,ixnumliq) = - min(-num_tem, state%q(i,k,ixnumliq)/ztodt)
+         else
+            num_tem = 3. * ptend%q(i,k,ixcldliq) / (4.0*3.14* 8.0e-6**3*997.0) * liq_mass_to_num  ! XL XL XL
+            ptend%q(i,k,ixnumliq) = num_tem
+         endif
+         ! Ice
+         if (ptend%q(i,k,ixcldice) .lt. 0) then
+            if (state%q(i,k,ixcldice) .gt. 0) then
+               ! change number in proportion to current number
+               num_tem = ptend%q(i,k,ixcldice) / state%q(i,k,ixcldice) * state%q(i,k,ixnumice)
+            else
+               num_tem = 0.0
+            endif
+            ptend%q(i,k,ixnumice) = - min(-num_tem, state%q(i,k,ixnumice)/ztodt)
+         else
+            num_tem = 3. * ptend%q(i,k,ixcldice) / (4.0*3.14*25.0e-6**3*500.0) * ice_mass_to_num  ! XL XL XL
+            ptend%q(i,k,ixnumice) = num_tem
+         endif
+      end do
    end do
 
    call outfld('YOGDNUMLIQ ',ptend%q(1,1,ixnumliq) ,pcols   ,lchnk   )
    call outfld('YOGDNUMICE ',ptend%q(1,1,ixnumice) ,pcols   ,lchnk   )
-
+   ! XL XL XL
 
 end subroutine yog_tend
 

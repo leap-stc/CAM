@@ -37,6 +37,8 @@ module physpkg
 
   use offline_driver,   only: offline_driver_dorun
 
+  use yog_intr, only: yog_tend, yog_init, yog_final
+
   implicit none
   private
   save
@@ -54,6 +56,7 @@ module physpkg
   character(len=16) :: shallow_scheme
   character(len=16) :: macrop_scheme
   character(len=16) :: microp_scheme
+  character(len=16) :: yog_scheme     ! default set in phys_control.F90, use namelist to change
   character(len=16) :: subcol_scheme
   character(len=32) :: cam_take_snapshot_before ! Physics routine to take a snapshot "before"
   character(len=32) :: cam_take_snapshot_after  ! Physics routine to take a snapshot "after"
@@ -133,6 +136,7 @@ contains
     use ghg_data,           only: ghg_data_register
     use vertical_diffusion, only: vd_register
     use convect_deep,       only: convect_deep_register
+    use yog_intr,           only: yog_register
     use convect_diagnostics,only: convect_diagnostics_register
     use radiation,          only: radiation_register
     use co2_cycle,          only: co2_register
@@ -171,6 +175,7 @@ contains
 
     ! Get physics options
     call phys_getopts(shallow_scheme_out          = shallow_scheme, &
+                      yog_scheme_out              = yog_scheme, &
                       macrop_scheme_out           = macrop_scheme,   &
                       microp_scheme_out           = microp_scheme,   &
                       cld_macmic_num_steps_out    = cld_macmic_num_steps, &
@@ -303,6 +308,11 @@ contains
 
        ! deep convection
        call convect_deep_register
+
+       ! YOG neural-net convection correction (additive on top of ZM)
+       if (yog_scheme=='on') then
+          call yog_register
+       end if
 
        ! convection diagnostics
        call convect_diagnostics_register
@@ -985,6 +995,11 @@ contains
     ! Initialize qneg3 and qneg4
     call qneg_init()
 
+    ! Initialise YOG scheme
+    if (yog_scheme=='on') then
+        call yog_init()
+    end if
+
     ! Initialize phys TEM diagnostics
     call phys_grid_ctem_init()
 
@@ -1351,6 +1366,9 @@ contains
     call chem_final
     call carma_final
     call wv_sat_final
+    if (yog_scheme=='on') then
+       call yog_final()
+    end if
     call microp_aero_final()
     call phys_grid_ctem_final()
     if(Nudge_Model) call nudging_final()
@@ -2998,6 +3016,20 @@ contains
 
     ! Check energy integrals, including "reserved liquid"
     flx_cnd(:ncol) = prec_dp(:ncol) + rliq(:ncol)
+
+    ! Yuval O'Gorman scheme
+    if (yog_scheme=='on') then
+        call t_startf('yog_nn')
+
+        call yog_tend(ztodt, state, ptend, pbuf, cam_in%landfrac)
+
+        call physics_update(state, ptend, ztodt, tend)
+
+        call t_stopf('yog_nn')
+
+        flx_cnd(:ncol) = prec_dp(:ncol)
+        call check_energy_cam_chng(state, tend, "yog_nn", nstep, ztodt, zero, flx_cnd, zero, zero)
+    end if
     call check_energy_cam_chng(state, tend, "convect_deep", nstep, ztodt, zero, flx_cnd, snow_dp, zero)
 
     !===================================================

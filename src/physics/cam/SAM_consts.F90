@@ -82,13 +82,13 @@ module SAM_consts_mod
   ! ---------------------------
   ! SAM Grid Variables
   ! ---------------------------
-  integer, parameter :: input_ver_dim = 49 ! XL XL XL
+  ! Outputs from NN are supplied at lowest half-model levels for sedimentation fluxes,
+  ! and at interface levels for fluxes (as flux at bottom boundary is zero).
+  integer, parameter :: nrf = 54
+      !! number of vertical levels the NN uses -- raised from 49 (~160 hPa top) to 54
+      !! (~106 hPa top) in the config_3017 retrain, resolving upper-troposphere issues
+  integer, parameter :: input_ver_dim = nrf
       !! The number of cells in a SAM atmospheric column on which the neural net was trained
-  
-  ! Outputs from NN are supplied at lowest 30 half-model levels for sedimentation fluxes,
-  ! and at 29 levels for fluxes (as flux at bottom boundary is zero).
-  integer, parameter :: nrf = 49 ! XL XL XL 
-      !! number of vertical levels the NN uses
   integer, parameter :: nrfq = nrf - 1
       !! number of vertical levels the NN uses when boundary condition is set to 0
 
