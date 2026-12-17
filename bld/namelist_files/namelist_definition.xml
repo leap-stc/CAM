@@ -3722,6 +3722,13 @@ Type of shallow convection scheme employed.
 Default: set by build-namelist (depends on {{ hilight }}eddy_scheme{{ closehilight }}).
 </entry>
 
+<entry id="yog_scheme" type="char*16" category="conv"
+       group="phys_ctl_nl" valid_values="on,off" >
+Whether to run the Yuval-O'Gorman Scheme.
+'off' for no running; or 'on' to run.
+Default: 'off'.
+</entry>
+
 <entry id="do_beljaars" type="logical" category="pbl"
        group="blj_nl" valid_values="" >
 Logical switch to turn on the beljaars scheme
@@ -4635,6 +4642,32 @@ Default: 0.22
        group="clubb_mf_nl" valid_values="" >
 Real: number of plumes in mass flux ensemble
 Default: 10
+</entry>
+
+<!-- YOG parameters -->
+<entry id="yog_nn_weights" type="char*132" input_pathname="abs" category="conv"
+       group="yog_params_nl" valid_values="" >
+Absolute path to the neural net weights used for the YOG deep convection scheme.
+</entry>
+
+<!-- YOG parameters -->
+<entry id="yog_nn_scale" type="char*132" input_pathname="abs" category="conv"
+       group="yog_params_nl" valid_values="" >
+Absolute path to the neural net weights used for the YOG deep convection scheme.
+</entry>
+
+<entry id="SAM_sounding" type="char*132" input_pathname="abs" category="conv"
+       group="yog_params_nl" valid_values="" >
+Absolute path to the SAM sounding profile used for the YOG deep convection scheme.
+</entry>
+
+<entry id="yog_lat_max" type="real" category="conv"
+       group="yog_params_nl" valid_values="" >
+Maximum absolute latitude (degrees) at which the YOG deep convection scheme
+is applied. The YOG neural net was trained on tropical SAM data; outside
+this latitude band its tendencies are zeroed and the standard ZM deep
+convection scheme (which always runs) is left unmodified.
+Default: 30.0
 </entry>
 
 <!-- CARMA Sectional Microphysics -->
